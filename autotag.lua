@@ -29,7 +29,7 @@
 
 addon.name    = 'autotag';
 addon.author  = 'Claude';
-addon.version = '1.5.6';
+addon.version = '1.5.7';
 addon.desc    = 'Auto-gets an Imperial Army I.D. tag from Rytaal and Nyzul Isle Assault orders from Sorrowful Sage when in range.';
 addon.link    = '';
 
@@ -109,9 +109,17 @@ local state = {
     fails     = { rytaal = 0, sage = 0, shajaf = 0, shash = 0 },
     warned    = { rytaal = false, report = false, sage = false, shajaf = false, shash = false },
     index     = { rytaal = nil, sage = nil, shajaf = nil, shash = nil },
-    next_scan = { rytaal = 0, sage = 0, shajaf = 0, shash = 0 },
+    scan      = nil,   -- { at, x, y, still }  the last look through the entity list
+    plans     = {},    -- what each NPC is needed for (refreshed once a second)
+    next_plan = 0,
     next_tick = 0,
 };
+
+local HOME_ZONE = 50;       -- Aht Urhgan Whitegate: all four NPCs are here, so nothing is searched elsewhere
+local SCAN_GAP  = 2.0;      -- at most one look through the entity list per this many seconds...
+local SCAN_MOVE = 5.0;      -- ...and only after moving this many yalms (NPCs load as you get near them)
+local SCAN_WAIT = 10.0;     -- standing still: look again after this long (NPCs still loading in)...
+local SCAN_STILL = 3;       -- ...this many times, then not until you move
 
 local MAX_FAILS = 2;
 
@@ -403,32 +411,36 @@ local function key_for_index(idx)
     return nil;
 end
 
-local function find_npc(key, now)
-    local ent = mm():GetEntity();
-    local t   = TARGETS[key];
-    local idx = state.index[key];
+-- The NPC's index if it is loaded right now. Only looks at the remembered index, never searches.
+local function find_npc(key)
+    local ent, idx = mm():GetEntity(), state.index[key];
+    if (idx == nil or ent:GetRawEntity(idx) == nil) then return nil; end
+    local n = ent:GetName(idx);
+    return (n ~= nil and n:lower() == TARGETS[key].name) and idx or nil;
+end
 
-    if (idx ~= nil and ent:GetRawEntity(idx) ~= nil) then
-        local n = ent:GetName(idx);
-        if (n ~= nil and n:lower() == t.name) then
-            return idx;
+-- One look through the entity list for all the NPCs together. It only reads this game's memory
+-- (nothing goes to the server), and only happens after moving or a few times just after zoning in.
+local function scan_npcs(me, now)
+    local ent  = mm():GetEntity();
+    local x, y = ent:GetLocalPositionX(me), ent:GetLocalPositionY(me);
+    local s    = state.scan;
+    local still = 0;
+    if (s ~= nil) then
+        if (now - s.at < SCAN_GAP) then return; end
+        if ((x - s.x) ^ 2 + (y - s.y) ^ 2 < SCAN_MOVE ^ 2) then
+            if (s.still >= SCAN_STILL or now - s.at < SCAN_WAIT) then return; end
+            still = s.still + 1;
         end
     end
-    state.index[key] = nil;
-
-    if (now < state.next_scan[key]) then return nil; end
-    state.next_scan[key] = now + 2;
+    state.scan = { at = now, x = x, y = y, still = still };
 
     for i = 1, 0x8FF do   -- some NPCs (e.g. Shasharoon) sit above 0x3FF
         if (ent:GetRawEntity(i) ~= nil) then
-            local n = ent:GetName(i);
-            if (n ~= nil and n:lower() == t.name) then
-                state.index[key] = i;
-                return i;
-            end
+            local key = key_for_index(i);
+            if (key ~= nil) then state.index[key] = i; end
         end
     end
-    return nil;
 end
 
 local function reset_zone()
@@ -443,10 +455,11 @@ local function reset_zone()
     state.after_report = false;
     state.out_of_tags = false;   -- tags refill over time: try Rytaal again after zoning
     for _, key in ipairs(ORDER) do
-        state.index[key]     = nil;
-        state.next_scan[key] = 0;
-        state.fails[key]     = 0;
+        state.index[key] = nil;
+        state.fails[key] = 0;
     end
+    state.scan, state.plans, state.next_plan = nil, {}, 0;
+    state.away_said = nil;
     for k in pairs(state.warned) do state.warned[k] = false; end
 end
 
@@ -560,8 +573,8 @@ end
 
 -- Talk again right away (used for Rytaal's second talk).
 local function talk_again_soon(key, now)
-    state.cooldown[key]  = now;
-    state.next_scan[key] = 0;
+    state.cooldown[key] = now;
+    state.next_plan     = 0;
 end
 
 local function check_result(now)
@@ -847,40 +860,60 @@ local function tick(now)
         end
     end
 
+    -- The NPCs are all in Whitegate: anywhere else there is nothing to look for.
+    if (zone ~= HOME_ZONE) then
+        state.next_tick = now + 1;
+        if (not state.away_said) then
+            state.away_said = true;
+            dbg(('not in Whitegate (zone %d): NPC search is off'):format(zone));
+        end
+        return;
+    end
+
     if (ent:GetStatus(me) ~= 0) then return; end   -- only when idle / running (not engaged, in an event, etc.)
+
+    -- Which NPCs are needed? Checked once a second.
+    if (now >= state.next_plan) then
+        state.next_plan = now + 1;
+        for _, key in ipairs(ORDER) do
+            state.plans[key] = (auto_on(key) and state.fails[key] < MAX_FAILS) and plan_for(key) or nil;
+        end
+    end
+
+    -- Search only if a needed NPC isn't loaded yet.
+    for _, key in ipairs(ORDER) do
+        if (state.plans[key] ~= nil and now >= state.cooldown[key] and find_npc(key) == nil) then
+            scan_npcs(me, now);
+            break;
+        end
+    end
 
     local why = (cfg.debug and now >= (state.next_why or 0)) and {} or nil;
     if (why) then state.next_why = now + 5; end
     for _, key in ipairs(ORDER) do
+        local seq = state.plans[key];
+        local idx = seq and find_npc(key) or nil;
         if (why) then
-            local seq0 = plan_for(key);
-            local idx0 = seq0 and find_npc(key, now) or nil;
             why[#why + 1] = ('%s:%s%s%s'):format(key,
-                (not auto_on(key)) and 'off' or (state.fails[key] >= MAX_FAILS and 'locked' or (now < state.cooldown[key] and 'cooldown' or (seq0 or 'nothing to do'))),
-                (seq0 and idx0 == nil) and ' (not found)' or '',
-                idx0 and (' %.1fy'):format(math.sqrt(ent:GetDistance(idx0))) or '');
+                (not auto_on(key)) and 'off' or (state.fails[key] >= MAX_FAILS and 'locked' or (now < state.cooldown[key] and 'cooldown' or (seq or 'nothing to do'))),
+                (seq and idx == nil) and ' (not nearby)' or '',
+                idx and (' %.1fy'):format(math.sqrt(ent:GetDistance(idx))) or '');
         end
-        if (auto_on(key) and state.fails[key] < MAX_FAILS and now >= state.cooldown[key]) then
-            local seq = plan_for(key);
-            if (seq ~= nil) then
-                local idx = find_npc(key, now);
-                if (idx ~= nil) then
-                    local dist = math.sqrt(ent:GetDistance(idx));
-                    if (dist <= cfg.distance) then
-                        if (learned(seq)) then
-                            talk_to(key, seq, idx, now);
-                            return;
-                        elseif (seq == 'report' and learned('rytaal')) then
-                            -- Report menu not learned yet: the tag menu + immediate retry handles it.
-                            talk_to(key, 'rytaal', idx, now);
-                            return;
-                        elseif (not state.warned[seq]) then
-                            state.warned[seq] = true;
-                            msg(('%s menu not learned yet. Talk to %s by hand once and pick the options; the addon will remember them.'):format(
-                                SEQ_LABELS[seq], TARGETS[key].label));
-                        end
-                    end
-                end
+        if (idx ~= nil and now >= state.cooldown[key] and math.sqrt(ent:GetDistance(idx)) <= cfg.distance) then
+            seq = plan_for(key);   -- in range: make sure it is still needed right now
+            if (seq == nil) then
+                state.plans[key] = nil;
+            elseif (learned(seq)) then
+                talk_to(key, seq, idx, now);
+                return;
+            elseif (seq == 'report' and learned('rytaal')) then
+                -- Report menu not learned yet: the tag menu + immediate retry handles it.
+                talk_to(key, 'rytaal', idx, now);
+                return;
+            elseif (not state.warned[seq]) then
+                state.warned[seq] = true;
+                msg(('%s menu not learned yet. Talk to %s by hand once and pick the options; the addon will remember them.'):format(
+                    SEQ_LABELS[seq], TARGETS[key].label));
             end
         end
     end
@@ -1225,6 +1258,7 @@ ashita.events.register('command', 'autotag_command', function (e)
         for k in pairs(state.warned) do state.warned[k] = false; end
         state.pending, state.verify, state.queue, state.retried = nil, nil, {}, false;
         state.tell, state.hand = nil, nil;
+        state.scan, state.next_plan = nil, 0;
         state.out_of_tags = false;
         if (not has_isnm()) then cfg.isnm_day = nil; end
         cfg.shash_day = nil;
