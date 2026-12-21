@@ -12,7 +12,7 @@ When you pass within range (default 5 yalms):
 | Rytaal | Imperial Army I.D. tag. After an assault he needs two talks (the report, then the new tag); autotag does both. |
 | Sorrowful Sage | Nyzul Isle Assault orders, once you have an I.D. tag and no orders |
 | Shajaf | ISNM order |
-| Shasharoon | Second ISNM order, once you have Shajaf's |
+| Shasharoon | Second ISNM order, once you have Shajaf's (spends up to 17,000 Imperial Standing) |
 
 Each NPC can be switched on or off in the addon's window.
 
