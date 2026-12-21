@@ -29,7 +29,7 @@
 
 addon.name    = 'autotag';
 addon.author  = 'Claude';
-addon.version = '1.5.4';
+addon.version = '1.5.5';
 addon.desc    = 'Auto-gets an Imperial Army I.D. tag from Rytaal and Nyzul Isle Assault orders from Sorrowful Sage when in range.';
 addon.link    = '';
 
@@ -232,6 +232,13 @@ end
 local LEARNED_PATH = addon.path:gsub('[\\/]+$', '') .. '\\learned.lua';
 local learned_seq  = { rytaal = {}, report = {}, sage = {}, shajaf = {}, shash = {} };
 
+-- Shasharoon's small menu doesn't come as a normal event packet, so his menu replies are
+-- recorded and replayed byte for byte (hex strings).
+local learned_raw = { shash = {} };
+
+local function to_hex(d) return (d:gsub('.', function (c) return ('%02X'):format(c:byte()); end)); end
+local function from_hex(h) return (h:gsub('..', function (x) return string.char(tonumber(x, 16)); end)); end
+
 local function save_learned()
     local f = io.open(LEARNED_PATH, 'w');
     if (f == nil) then
@@ -246,6 +253,9 @@ local function save_learned()
         end
         f:write('    },\n');
     end
+    f:write('    shash_raw = {\n');
+    for _, h in ipairs(learned_raw.shash) do f:write(('        %q,\n'):format(h)); end
+    f:write('    },\n');
     f:write('}\n');
     f:close();
 end
@@ -260,6 +270,7 @@ local function load_learned()
                     learned_seq[key] = t[key];
                 end
             end
+            if (type(t.shash_raw) == 'table') then learned_raw.shash = t.shash_raw; end
         end
     end
 
@@ -437,7 +448,16 @@ local function talk_to(key, seq, idx, now)
     if (NO_MENU[seq]) then
         -- No menu to answer: just wait for the key item.
         msg(('Talking to %s for %s...'):format(TARGETS[key].label, TARGETS[key].item));
-        state.verify = { kis = ki_count(), key = key, seq = seq, had_orders = has_any_orders(), deadline = now + 12 };   -- his lines take ~6s before the key item
+        state.watch_in = now + 4;   -- debug: log what the server sends back
+        if (key == 'shash' and #learned_raw.shash > 0) then
+            state.queue = {};
+            for i, h in ipairs(learned_raw.shash) do
+                table.insert(state.queue, { at = now + 1.0 + (i - 1) * STEP_GAP, data = from_hex(h) });
+            end
+        elseif (key == 'shash') then
+            msg('Shasharoon: pick "Secret mission?" in his menu by hand this once; autotag will remember it.');
+        end
+        state.verify = { kis = ki_count(), key = key, seq = seq, had_orders = has_any_orders(), deadline = now + ((key == 'shash' and #learned_raw.shash == 0) and 30 or 12) };   -- his lines take ~6s before the key item
         return;
     end
     state.pending       = { key = key, seq = seq, npc_id = sid, npc_index = idx, expires = now + ((key == 'rytaal') and RYTAAL_WAIT or 4) };
@@ -923,7 +943,11 @@ ashita.events.register('d3d_present', 'autotag_present', function ()
     tick(now);
 end);
 
+local QUIET_IN = { [0x00D] = true, [0x00E] = true, [0x017] = true, [0x028] = true, [0x037] = true, [0x067] = true, [0x0DF] = true, [0x0DD] = true, [0x063] = true };
 ashita.events.register('packet_in', 'autotag_packet_in', function (e)
+    if (cfg.debug and state.watch_in ~= nil and os.clock() < state.watch_in and not QUIET_IN[e.id]) then
+        dbg(('in 0x%03X size=%d'):format(e.id, e.size or #e.data));
+    end
     if (e.id == 0x00A) then
         reset_zone();
         return;
@@ -1014,6 +1038,23 @@ end);
 
 ashita.events.register('packet_out', 'autotag_packet_out', function (e)
     if (e.id ~= 0x05B or e.injected) then return; end
+
+    -- A menu reply to Shasharoon: keep its bytes to replay later.
+    if (key_for_index(u16(e.data, 0x0C)) == 'shash') then
+        local now = os.clock();
+        if (state.shash_rec == nil or now > state.shash_rec.last + 30) then state.shash_rec = { list = {}, last = now }; end
+        local d = e.data:sub(1, 2) .. '\0\0' .. e.data:sub(5);   -- clear the sequence number
+        table.insert(state.shash_rec.list, to_hex(d));
+        state.shash_rec.last = now;
+        dbg(('recorded Shasharoon reply option=%d auto=%d'):format(u32(e.data, 0x08), u8(e.data, 0x0E)));
+        if (u8(e.data, 0x0E) == 0) then
+            learned_raw.shash = state.shash_rec.list;
+            state.shash_rec = nil;
+            save_learned();
+            good('Learned Shasharoon\'s menu. It will be automatic from now on, for all characters.');
+        end
+        return;
+    end
 
     local r = state.rec;
     if (r == nil or r.finished) then return; end
