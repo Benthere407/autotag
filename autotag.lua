@@ -29,7 +29,7 @@
 
 addon.name    = 'autotag';
 addon.author  = 'Claude';
-addon.version = '1.5.3';
+addon.version = '1.5.4';
 addon.desc    = 'Auto-gets an Imperial Army I.D. tag from Rytaal and Nyzul Isle Assault orders from Sorrowful Sage when in range.';
 addon.link    = '';
 
@@ -205,7 +205,7 @@ end
 
 -- Shajaf's one-order-a-day limit resets at Japanese midnight (UTC+9).
 local function jp_day()
-    return math.floor((os.time(os.date('!*t')) + 9 * 3600) / 86400);
+    return math.floor((os.time() + 9 * 3600) / 86400);   -- os.time() is already UTC seconds
 end
 
 -- Rytaal's tag menu (event 0x34) carries the I.D. tag key item id followed by the tags in stock
@@ -386,7 +386,7 @@ local function find_npc(key, now)
     if (now < state.next_scan[key]) then return nil; end
     state.next_scan[key] = now + 2;
 
-    for i = 1, 0x3FF do
+    for i = 1, 0x8FF do   -- some NPCs (e.g. Shasharoon) sit above 0x3FF
         if (ent:GetRawEntity(i) ~= nil) then
             local n = ent:GetName(i);
             if (n ~= nil and n:lower() == t.name) then
