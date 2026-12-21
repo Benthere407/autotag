@@ -29,7 +29,7 @@
 
 addon.name    = 'autotag';
 addon.author  = 'Claude';
-addon.version = '1.5.5';
+addon.version = '1.5.6';
 addon.desc    = 'Auto-gets an Imperial Army I.D. tag from Rytaal and Nyzul Isle Assault orders from Sorrowful Sage when in range.';
 addon.link    = '';
 
@@ -94,6 +94,8 @@ local ki = { tag = 783, nyzul = 789, orders = { 784, 785, 786, 787, 788, 789 }, 
 local state = {
     pending   = nil,   -- { key, seq, npc_id, npc_index, expires }  talk sent, waiting for the event
     queue     = {},    -- { at, data }  0x5B packets waiting to be sent
+    tell      = nil,   -- { at, text }  answer to Shasharoon's custom menu waiting to be sent
+    hand      = nil,   -- { title, picks, kis, expires }  Shasharoon menus being answered by hand
     verify    = nil,   -- { key, seq, had_orders, deadline }  waiting for the result
     block_5c  = 0,     -- block incoming 0x5C (event update) until this time
     rec       = nil,   -- manual interaction being recorded
@@ -145,6 +147,37 @@ local function u32(d, off) return (struct.unpack('<I', d, off + 1)); end
 
 local function inject_out(id, data)
     AshitaCore:GetPacketManager():AddOutgoingPacket(id, { data:byte(1, -1) });
+end
+
+-- Shasharoon's menu is a CatsEye custom menu, not an FFXI event: the server sends a tell (0x017) from
+-- "_CUSTOM_MENU" holding "Title""Option 1""Option 2"..., and the pick goes back as a tell (0x0B6) to it.
+local MENU_NAME   = '_CUSTOM_MENU';
+local SHASH_PICKS = { ["Shasharoon's Secrets"] = 'Secret mission?' };   -- menu title -> option to pick
+local SHASH_MAX   = 17000;   -- say Yes to a purchase of at most this much Imperial Standing
+
+-- His second menu: "Purchase Confid. Imperial Order (17,000 IS)?" with No / Yes.
+local function shash_purchase(title)
+    local price = title:match('^Purchase .*Imperial Order %(([%d,]+) IS%)');
+    price = price and tonumber((price:gsub(',', '')));
+    return (price ~= nil and price <= SHASH_MAX) and 'Yes' or nil;
+end
+
+local function cstr(d, off, len)
+    return (d:sub(off + 1, len and (off + len) or -1):match('^[^%z]*'));
+end
+
+local function parse_custom_menu(text)
+    if (text:sub(1, 1) ~= '"') then return nil; end
+    local parts = {};
+    for p in text:gmatch('"([^"]*)"') do parts[#parts + 1] = p; end
+    if (#parts < 2) then return nil; end
+    return table.remove(parts, 1), parts;
+end
+
+local function send_custom_pick(text)
+    local body = '\3\0' .. MENU_NAME .. ('\0'):rep(15 - #MENU_NAME) .. text .. '\0';
+    body = body .. ('\0'):rep((4 - #body % 4) % 4);
+    inject_out(0xB6, struct.pack('<HH', 0xB6 + ((#body + 4) / 4) * 512, 0) .. body);
 end
 
 local function resolve_key_items()
@@ -232,13 +265,6 @@ end
 local LEARNED_PATH = addon.path:gsub('[\\/]+$', '') .. '\\learned.lua';
 local learned_seq  = { rytaal = {}, report = {}, sage = {}, shajaf = {}, shash = {} };
 
--- Shasharoon's small menu doesn't come as a normal event packet, so his menu replies are
--- recorded and replayed byte for byte (hex strings).
-local learned_raw = { shash = {} };
-
-local function to_hex(d) return (d:gsub('.', function (c) return ('%02X'):format(c:byte()); end)); end
-local function from_hex(h) return (h:gsub('..', function (x) return string.char(tonumber(x, 16)); end)); end
-
 local function save_learned()
     local f = io.open(LEARNED_PATH, 'w');
     if (f == nil) then
@@ -253,9 +279,6 @@ local function save_learned()
         end
         f:write('    },\n');
     end
-    f:write('    shash_raw = {\n');
-    for _, h in ipairs(learned_raw.shash) do f:write(('        %q,\n'):format(h)); end
-    f:write('    },\n');
     f:write('}\n');
     f:close();
 end
@@ -270,7 +293,6 @@ local function load_learned()
                     learned_seq[key] = t[key];
                 end
             end
-            if (type(t.shash_raw) == 'table') then learned_raw.shash = t.shash_raw; end
         end
     end
 
@@ -320,7 +342,7 @@ local function set_learned(seq, steps)
         SEQ_LABELS[seq], #steps, #steps == 1 and '' or 's'));
 end
 
--- Shasharoon has no menu: talking to him hands over the key item straight away.
+-- Shasharoon has no event menu to learn: his custom menu is answered from SHASH_PICKS.
 local NO_MENU = { shash = true };
 
 local function learned(seq)
@@ -412,6 +434,8 @@ end
 local function reset_zone()
     state.pending  = nil;
     state.queue    = {};
+    state.tell     = nil;
+    state.hand     = nil;
     state.verify   = nil;
     state.block_5c = 0;
     state.rec      = nil;
@@ -446,18 +470,10 @@ local function talk_to(key, seq, idx, now)
 
     state.cooldown[key] = now + 15;
     if (NO_MENU[seq]) then
-        -- No menu to answer: just wait for the key item.
+        -- His custom menu is answered in packet_in; wait for the key item.
         msg(('Talking to %s for %s...'):format(TARGETS[key].label, TARGETS[key].item));
         state.watch_in = now + 4;   -- debug: log what the server sends back
-        if (key == 'shash' and #learned_raw.shash > 0) then
-            state.queue = {};
-            for i, h in ipairs(learned_raw.shash) do
-                table.insert(state.queue, { at = now + 1.0 + (i - 1) * STEP_GAP, data = from_hex(h) });
-            end
-        elseif (key == 'shash') then
-            msg('Shasharoon: pick "Secret mission?" in his menu by hand this once; autotag will remember it.');
-        end
-        state.verify = { kis = ki_count(), key = key, seq = seq, had_orders = has_any_orders(), deadline = now + ((key == 'shash' and #learned_raw.shash == 0) and 30 or 12) };   -- his lines take ~6s before the key item
+        state.verify = { kis = ki_count(), key = key, seq = seq, had_orders = has_any_orders(), deadline = now + 12 };   -- his lines take ~6s before the key item
         return;
     end
     state.pending       = { key = key, seq = seq, npc_id = sid, npc_index = idx, expires = now + ((key == 'rytaal') and RYTAAL_WAIT or 4) };
@@ -561,6 +577,10 @@ local function check_result(now)
             state.fails.shash    = 0;
             state.cooldown.shash = now + 5;
             state.verify         = nil;
+        elseif (now > v.deadline and not v.picked) then
+            -- Never got as far as his menu, so today's try isn't used up.
+            state.verify = nil;
+            fail('shash', 'no menu from the NPC');
         elseif (now > v.deadline) then
             state.verify = nil;
             cfg.shash_day = jp_day();
@@ -651,6 +671,63 @@ local function check_result(now)
     end
 end
 
+----------------------------------------------------------------------------------------------------
+-- Shasharoon's custom menu
+----------------------------------------------------------------------------------------------------
+local function shash_pick(title, options)
+    local pick = SHASH_PICKS[title] or shash_purchase(title) or (cfg.shash_picks ~= nil and cfg.shash_picks[title]) or nil;
+    for _, o in ipairs(options) do
+        if (o == pick) then return pick; end
+    end
+    return nil;
+end
+
+-- A custom menu arrived. Returns true if the addon answers it (so it should be hidden).
+local function on_custom_menu(title, options, now)
+    local v    = state.verify;
+    local ours = (v ~= nil and v.key == 'shash');
+    -- Other NPCs use custom menus too: only touch menus that belong to Shasharoon.
+    if (not ours and state.hand == nil and SHASH_PICKS[title] == nil) then return false; end
+    dbg(('custom menu "%s": %s'):format(title, table.concat(options, ' / ')));
+
+    if (ours) then
+        local pick = shash_pick(title, options);
+        local name = mm():GetParty():GetMemberName(0);
+        if (pick ~= nil and name ~= nil and name ~= '') then
+            state.tell = { at = now + 0.4, text = ('GMTELL(%s): Question(%s): Result (%s)'):format(name, title, pick) };
+            v.picked   = true;
+            v.deadline = now + 12;
+            dbg(('picking "%s"'):format(pick));
+            return true;
+        end
+        state.verify = nil;
+        state.cooldown.shash = now + 60;
+        msg(('Shasharoon menu "%s" is new to me. Pick the option by hand and the addon will remember it.'):format(title));
+    end
+
+    local h = state.hand or { picks = {}, kis = ours and v.kis or ki_count() };
+    h.title, h.expires = title, now + 60;
+    state.hand = h;
+    return false;
+end
+
+-- Keep what was picked by hand, once it gave a key item.
+local function check_hand(now)
+    local h = state.hand;
+    if (h == nil or now < (h.next_check or 0)) then return; end
+    h.next_check = now + 1;
+    if (next(h.picks) ~= nil and ki_count() > h.kis) then
+        state.hand = nil;
+        if (cfg.shash_picks == nil) then cfg.shash_picks = T{}; end
+        for t, o in pairs(h.picks) do cfg.shash_picks[t] = o; end
+        cfg.shash_day = jp_day();
+        settings.save();
+        good('Got the second ISNM key item from Shasharoon. Menu choices remembered.');
+    elseif (now > h.expires) then
+        state.hand = nil;
+    end
+end
+
 local function check_recording(now)
     local r = state.rec;
     if (r == nil) then return; end
@@ -711,6 +788,11 @@ end
 
 local function tick(now)
     process_queue(now);
+    if (state.tell ~= nil and now >= state.tell.at) then
+        send_custom_pick(state.tell.text);
+        state.tell = nil;
+    end
+    check_hand(now);
 
     -- Remember that an assault was actually run (win or lose), so the report to Rytaal is due.
     local party = mm():GetParty();
@@ -741,7 +823,7 @@ local function tick(now)
 
     -- Look for an NPC to talk to.
     if (not cfg.enabled) then return; end
-    if (state.pending ~= nil or #state.queue > 0 or state.verify ~= nil or state.rec ~= nil) then return; end
+    if (state.pending ~= nil or #state.queue > 0 or state.verify ~= nil or state.rec ~= nil or state.hand ~= nil) then return; end
 
     local me = party:GetMemberTargetIndex(0);
     if (me == nil or me == 0) then return; end
@@ -960,6 +1042,15 @@ ashita.events.register('packet_in', 'autotag_packet_in', function (e)
         return;
     end
 
+    if (e.id == 0x017) then
+        if (cstr(e.data, 0x08, 15) ~= MENU_NAME) then return; end
+        local title, options = parse_custom_menu(cstr(e.data, 0x17));
+        if (title ~= nil and on_custom_menu(title, options, os.clock())) then
+            e.blocked = true;
+        end
+        return;
+    end
+
     if (e.id ~= 0x032 and e.id ~= 0x034) then return; end
 
     local npc_id, npc_index, zone, menu;
@@ -1037,24 +1128,17 @@ ashita.events.register('packet_in', 'autotag_packet_in', function (e)
 end);
 
 ashita.events.register('packet_out', 'autotag_packet_out', function (e)
-    if (e.id ~= 0x05B or e.injected) then return; end
-
-    -- A menu reply to Shasharoon: keep its bytes to replay later.
-    if (key_for_index(u16(e.data, 0x0C)) == 'shash') then
-        local now = os.clock();
-        if (state.shash_rec == nil or now > state.shash_rec.last + 30) then state.shash_rec = { list = {}, last = now }; end
-        local d = e.data:sub(1, 2) .. '\0\0' .. e.data:sub(5);   -- clear the sequence number
-        table.insert(state.shash_rec.list, to_hex(d));
-        state.shash_rec.last = now;
-        dbg(('recorded Shasharoon reply option=%d auto=%d'):format(u32(e.data, 0x08), u8(e.data, 0x0E)));
-        if (u8(e.data, 0x0E) == 0) then
-            learned_raw.shash = state.shash_rec.list;
-            state.shash_rec = nil;
-            save_learned();
-            good('Learned Shasharoon\'s menu. It will be automatic from now on, for all characters.');
+    if (e.id == 0x0B6 and not e.injected and state.hand ~= nil) then
+        if (cstr(e.data, 0x06, 15) ~= MENU_NAME) then return; end
+        local q, o = cstr(e.data, 0x15):match('^GMTELL%([^)]*%): Question%((.*)%): Result %((.*)%)$');
+        if (q ~= nil and q == state.hand.title) then
+            state.hand.picks[q] = o;
+            state.hand.expires  = os.clock() + 15;
+            dbg(('picked by hand: "%s" => "%s"'):format(q, o));
         end
         return;
     end
+    if (e.id ~= 0x05B or e.injected) then return; end
 
     local r = state.rec;
     if (r == nil or r.finished) then return; end
@@ -1140,6 +1224,7 @@ ashita.events.register('command', 'autotag_command', function (e)
         end
         for k in pairs(state.warned) do state.warned[k] = false; end
         state.pending, state.verify, state.queue, state.retried = nil, nil, {}, false;
+        state.tell, state.hand = nil, nil;
         state.out_of_tags = false;
         if (not has_isnm()) then cfg.isnm_day = nil; end
         cfg.shash_day = nil;

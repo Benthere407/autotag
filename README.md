@@ -29,7 +29,7 @@ Talk to each NPC by hand once and pick the options you want. autotag learns the 
 and replays them from then on. All your characters share them (`learned.lua`).
 
 The included `learned.lua` already has choices for Rytaal's tag, Sorrowful Sage and Shajaf.
-Rytaal's after-assault report and Shasharoon have no menu, so they need no first talk: autotag
+Rytaal's after-assault report and Shasharoon's menu need no first talk: autotag
 just talks to them. To pick different options, use `/autotag clear` and talk to the NPC again.
 
 ## Commands
